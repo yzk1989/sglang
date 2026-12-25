@@ -11,6 +11,7 @@ from transformers import PretrainedConfig
 
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -203,6 +204,24 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             )
             hidden_states = forward_batch.spec_info.hidden_states
             if not forward_batch.forward_mode.is_idle():
+                if (
+                    get_parallel().enable_cp_tp_group_sharing
+                    and is_cp_active(forward_batch)
+                ):
+                    # The target returns HC states in full logical token order.
+                    # Fuse rotated token embeddings BEFORE Qwen4ExpModel shards
+                    # the widened stream. Pre-sharding here would split twice
+                    # and misalign uneven/multi-request zigzag batches.
+                    if (
+                        input_embeds.shape[0] != input_ids.shape[0]
+                        or hidden_states.shape != (
+                            input_ids.shape[0], self.hc_count * self.hidden_size
+                        )
+                    ):
+                        raise ValueError(
+                            "Qwen CP MTP requires full-token HC hidden states "
+                            "aligned with the rotated input embeddings."
+                        )
                 hidden_states = self._mtp_input_fusion(input_embeds, hidden_states)
 
             with get_global_expert_distribution_recorder().disable_this_region():

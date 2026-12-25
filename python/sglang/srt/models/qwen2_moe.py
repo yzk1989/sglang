@@ -19,6 +19,7 @@
 """Inference-only Qwen2MoE model compatible with HuggingFace weights."""
 
 import logging
+import os
 from contextlib import nullcontext
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
@@ -404,6 +405,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
             self.top_k = config.num_experts_per_tok
         self.is_nextn = is_nextn
+        # 1 overlaps shared experts with the routed kernel (legacy experiment).
+        # 2 overlaps only gate/top-k preparation, joining before routed EP work.
+        mega_shared_overlap = os.environ.get("SGLANG_QWEN_MEGA_SHARED_OVERLAP", "0")
+        self._mega_shared_overlap = mega_shared_overlap in ("1", "2")
+        self._mega_shared_prepare_only = mega_shared_overlap == "2"
         self._use_mega_moe = get_moe_a2a_backend().is_megamoe()
         self._mega_top_k = config.num_experts_per_tok + self.num_fused_shared_experts
         self._mega_intermediate_size = config.moe_intermediate_size
@@ -649,12 +655,38 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
 
         num_tokens = hidden_states.shape[0]
+        # Experimental: keep routed EP communication on the capture stream.
+        # Shared experts write a separate output and join before the final add.
+        overlap_shared = (
+            self._mega_shared_overlap
+            and self.alt_stream is not None
+            and self.shared_expert is not None
+            and num_tokens > 0
+            and get_is_capture_mode()
+            and not is_in_breakable_cuda_graph()
+            and not torch.compiler.is_compiling()
+        )
+        current_stream = torch.cuda.current_stream() if overlap_shared else None
+        prepare_only = overlap_shared and getattr(
+            self, "_mega_shared_prepare_only", False
+        )
         shared_output = None
         topk_ids = None
         topk_weights = None
         if num_tokens > 0:
+            if prepare_only:
+                # The shared branch can hide behind gate/top-k without competing
+                # with the persistent MegaMoE kernel for SM resources.
+                self.alt_stream.wait_stream(current_stream)
+                with torch.cuda.stream(self.alt_stream):
+                    shared_output = self._forward_shared_experts(hidden_states)
             router_logits, _ = self.gate(hidden_states)
-            shared_output = self._forward_shared_experts(hidden_states)
+            if overlap_shared and not prepare_only:
+                self.alt_stream.wait_stream(current_stream)
+                with torch.cuda.stream(self.alt_stream):
+                    shared_output = self._forward_shared_experts(hidden_states)
+            elif not overlap_shared:
+                shared_output = self._forward_shared_experts(hidden_states)
             topk_output = self.topk(
                 hidden_states,
                 router_logits,
@@ -670,6 +702,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             topk_ids = topk_output.topk_ids
             topk_weights = topk_output.topk_weights
 
+        if prepare_only:
+            current_stream.wait_stream(self.alt_stream)
         final_hidden_states = run_mega_routed_experts(
             self.experts,
             hidden_states,
@@ -680,6 +714,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             top_k=self._mega_top_k,
             num_tokens=num_tokens,
         )
+        if overlap_shared and not prepare_only:
+            current_stream.wait_stream(self.alt_stream)
         if shared_output is not None:
             final_hidden_states.add_(shared_output)
         return final_hidden_states

@@ -45,6 +45,19 @@ def resolve_qsa_indexer_dtype(name: str) -> torch.dtype:
     )
 
 
+def qsa_pending_ring_size(compress_ratio: int, speculative_window: int = 1) -> int:
+    """Retain an unfinished group plus every row of a verify window.
+
+    Raw keys are stored before any group is compressed. A width-W verification
+    can therefore need ratio-1 old keys and W new keys simultaneously. Round
+    capacity up to whole groups; compression and full-KV addressing keep ratio.
+    """
+    if compress_ratio <= 0 or speculative_window <= 0:
+        raise ValueError("QSA ratio and speculative window must be positive")
+    required = compress_ratio - 1 + speculative_window
+    return ((required + compress_ratio - 1) // compress_ratio) * compress_ratio
+
+
 class QSATokenToKVPool(HybridLinearKVPool):
     """Hybrid KV pool with the minimal BF16 state required by simple QSA."""
 
@@ -95,6 +108,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
         quant_method=None,
         post_capture_active: bool = False,
         qsa_indexer_dtype: torch.dtype = torch.bfloat16,
+        qsa_speculative_window: int = 1,
     ):
         if page_size <= 1 or page_size % qsa_compress_ratio != 0:
             raise ValueError(
@@ -162,15 +176,18 @@ class QSATokenToKVPool(HybridLinearKVPool):
         self.qsa_compressed_page_size = page_size // self.qsa_compress_ratio
         self.qsa_compressed_capacity = -(state_size // -self.qsa_compress_ratio)
         # Pre-compression index-K state is a per-request ring, not a per-token cache:
-        # only the pending group's ``ratio`` members must survive a forward,
-        # addressed as ``req_pool_idx * ratio + position % ratio``.
-        # Request slot 0 is never allocated, so rows [0, ratio) are the inert dump.
+        # Keep unfinished-group keys plus the whole verification window alive.
+        # Address with ring capacity; compression still uses compress_ratio.
+        # Request slot 0 is never allocated and remains the inert dump.
         if num_request_slots <= 0:
             raise ValueError(
                 f"QSA pending ring needs request slots, got {num_request_slots}"
             )
         self.qsa_num_request_slots = int(num_request_slots)
-        ring_slots = self.qsa_num_request_slots * self.qsa_compress_ratio
+        self.qsa_pending_ring_size = qsa_pending_ring_size(
+            self.qsa_compress_ratio, qsa_speculative_window
+        )
+        ring_slots = self.qsa_num_request_slots * self.qsa_pending_ring_size
         # These buffers participate in Mooncake PD transfer just like the base
         # KV and Mamba pools.  Keep their allocation in the same memory-saver
         # and Mooncake custom-pool regions; otherwise MNNVL cannot resolve the
@@ -273,7 +290,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
         )
 
     def get_qsa_pending_state_buf_infos(self):
-        """Per-request pending key-state and RoPE ring transfer buffers."""
+        """Register individual pending rows; P/D ring capacities may differ."""
         # A PP stage without a local QSA layer never writes the shared RoPE
         # ring.  Do not register it as a transfer source: otherwise that stage
         # can race with a QSA-owning stage and overwrite valid positions with
@@ -283,7 +300,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
         tensors = [*self.qsa_key_state_buffer_pool, self.qsa_rope_position_buffer]
         return self._get_paged_state_buf_infos(
             tensors,
-            self.qsa_compress_ratio,
+            1,
         )
 
     def get_qsa_pending_state_layer_ids(self):

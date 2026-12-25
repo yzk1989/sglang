@@ -468,6 +468,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         dispose_tensor(hidden_states)
         dispose_tensor(hidden_states_scale)
 
+        down_scale_tma_aligned = False
         if self.config.activation == "situ":
             situ_beta = self.config.gemm1_alpha
             situ_linear_beta = self.config.gemm1_clamp_limit
@@ -552,6 +553,30 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 swizzle=use_contig_swizzle,
             )
             del gateup_output
+        elif (
+            get_bool_env_var("SGLANG_QWEN_CONTIG_ACT_QUANT")
+            and _is_cuda
+            and self.swiglu_limit is None
+            and self.config.gemm1_alpha is None
+            and gateup_output.dtype == torch.bfloat16
+            and quant_info.w13_weight.dtype == torch.float8_e4m3fn
+            and not quant_info.use_mxfp8
+            and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            and scale_block_size == 128
+            and (N // 2) % 128 == 0
+        ):
+            # Dense mode preserves the original FP32 SiLU/multiply followed
+            # by BF16 rounding. Emit column-major scales in their final TMA
+            # layout, avoiding both the BF16 intermediate and a scale copy.
+            down_input_fp8, down_input_scale = per_token_group_quant(
+                gateup_output,
+                group_size=128,
+                fuse_silu_and_mul=True,
+                column_major_scales=True,
+                silu_and_mul_mode="dense",
+            )
+            down_scale_tma_aligned = True
+            del gateup_output
         else:
             from sglang.kernels.ops.quantization.fp8_kernel import (
                 sglang_per_token_group_quant_fp8,
@@ -619,7 +644,10 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 device=hidden_states_device,
                 dtype=torch.bfloat16,
             )
-        if deep_gemm_wrapper.DEEPGEMM_NEED_TMA_ALIGNED_SCALES:
+        if (
+            deep_gemm_wrapper.DEEPGEMM_NEED_TMA_ALIGNED_SCALES
+            and not down_scale_tma_aligned
+        ):
             down_input_scale = tma_align_input_scale(down_input_scale)
 
         # The down activation is quantized here, independently of dispatch.
@@ -1003,6 +1031,22 @@ def pre_permute_standard_to_deep_gemm(
         dispatch_output.topk_output,
     )
     topk_weights, topk_ids, _ = topk_output
+    pre_quant = dispatch_output.hidden_states_pre_quant
+    if pre_quant is not None:
+        q, scale = pre_quant
+        if (
+            not deep_gemm_sm120.use_swizzle()
+            or deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            or quant_info.use_mxfp8
+            or quant_info.block_shape != [128, 128]
+            or quant_info.w13_weight.dtype != torch.float8_e4m3fn
+            or q.dtype != torch.float8_e4m3fn
+            or not q.is_contiguous()
+            or q.shape != hidden_states.shape
+            or scale.dtype != torch.float32
+            or scale.shape != (q.shape[0], q.shape[1] // 128)
+        ):
+            raise ValueError("Unsupported pre-quantized DeepGEMM MoE input")
     # SM120's DeepGEMM grouped GEMM consumes standard-layout activations only.
     # Feeding it the shared masked/swizzled layout does not raise -- it silently
     # returns wrong results (GSM8K 0.96 -> 0.06, measured on 4x RTX 6000D), so
@@ -1025,7 +1069,8 @@ def pre_permute_standard_to_deep_gemm(
     topk_weights, topk_ids = topk_weights, topk_ids
 
     if (
-        deep_gemm_sm120.allows_masked_standard_layout()
+        pre_quant is None
+        and deep_gemm_sm120.allows_masked_standard_layout()
         and _should_use_masked_standard_layout(runner_config, quant_info, hidden_states)
     ):
         output_dtype = (
@@ -1122,15 +1167,19 @@ def pre_permute_standard_to_deep_gemm(
         )
 
         block_k = quant_info.block_shape[1] if quant_info.block_shape else 128
-        packed_input_source, packed_input_source_scale = (
-            sglang_per_token_group_quant_fp8(
-                hidden_states,
-                block_k,
-                column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+        if pre_quant is not None:
+            packed_input_source = pre_quant[0]
+            packed_input_source_scale = pre_quant[1].contiguous()
+        else:
+            packed_input_source, packed_input_source_scale = (
+                sglang_per_token_group_quant_fp8(
+                    hidden_states,
+                    block_k,
+                    column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                    scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                    scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                )
             )
-        )
         # ep_scatter writes every live row and the grouped GEMM's results for
         # the alignment padding are dropped by post_reorder, so the zeroing is
         # dead work -- 174 MB per layer at bs=64. The sibling dispatch path in
@@ -1179,9 +1228,10 @@ def pre_permute_standard_to_deep_gemm(
         expert_alignment=block_e,
         expert_start=expert_start,
     )
-    if packed_input_source is not hidden_states:
+    # Borrowed operands may still be consumed by a separate shared expert.
+    if pre_quant is None and packed_input_source is not hidden_states:
         dispose_tensor(packed_input_source)
-    if packed_input_source_scale is not None:
+    if pre_quant is None and packed_input_source_scale is not None:
         dispose_tensor(packed_input_source_scale)
 
     # Preserve the input when a shared expert or its gate may still use it.

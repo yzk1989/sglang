@@ -58,6 +58,8 @@ class GatedResidualState:
     # Produced by a stage's read and consumed by that same stage's write-back.
     normed: Optional[torch.Tensor] = None
     gate_partials: Optional[torch.Tensor] = None
+    # Optional local write/read fusion; no residual row movement occurs here.
+    attn_combine_and_ffn_mix: Optional[Callable] = None
 
     def _read(self, mix, residual, out_norm):
         if out_norm is not None:
@@ -73,6 +75,14 @@ class GatedResidualState:
         return self._read(self.attn_mix, residual, out_norm)
 
     def update_and_read_ffn_input(self, hidden_states, residual, out_norm=None):
+        if out_norm is None and self.attn_combine_and_ffn_mix is not None:
+            fused = self.attn_combine_and_ffn_mix(
+                hidden_states, (residual, self.normed, self.gate_partials)
+            )
+            if fused is not None:
+                hidden_states, residuals = fused
+                residual, self.normed, self.gate_partials = residuals
+                return hidden_states, residual
         residual = self.apply_attn_combine(hidden_states, residual)
         return self._read(self.ffn_mix, residual, out_norm)
 

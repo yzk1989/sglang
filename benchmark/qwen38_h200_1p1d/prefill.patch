@@ -1,0 +1,355 @@
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -29,0 +30,5 @@
++from sglang.srt.layers.cp.qwen_moe_fp8_transport import (
++    qwen_cp_moe_fp8_enabled,
++    qwen_cp_moe_fp8_transport,
++    register_qwen_cp_moe_fp8_layer,
++)
+@@ -41,0 +47,5 @@
++)
++from sglang.srt.layers.cp.qwen_gdn_async_projection import (
++    prepare_qwen_gdn_cp_workspace,
++    project_qwen_gdn_cp_input,
++    qwen_gdn_cp_async_enabled,
+@@ -1483,0 +1494 @@
++        gathers_attn_cp_input=qwen_gdn_cp_async_enabled(),
+@@ -1508,0 +1520 @@
++            gathers_attn_cp_input=sparse and qwen_cp_moe_fp8_enabled(),
+@@ -1596,0 +1609 @@
++                attn_combine_and_ffn_mix=self._attn_combine_and_ffn_mix,
+@@ -1601,0 +1615,3 @@
++
++        if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
++            register_qwen_cp_moe_fp8_layer(self.mlp)
+@@ -1619 +1635,2 @@
+-            and get_parallel().moe_ep_size == 1
++            and (get_parallel().moe_ep_size == 1
++                 or self.attn_hyper_connection._hc_fuse_norm)
+@@ -1660,0 +1678,18 @@
++
++    def _attn_combine_and_ffn_mix(self, hidden_states, residuals):
++        # This pair is atomic in GatedResidualState: communication/slicing has
++        # already happened before write-back, and there is no PLE or row move
++        # between the attention combine and this layer's FFN read. Cross-layer
++        # normalization still follows hc_norms' existing layout guards.
++        if (
++            not self.attn_hyper_connection._hc_fuse_norm
++            or residuals[2] is not None
++            or hidden_states.shape[0] <= 32
++        ):
++            return None
++        residual, normalized = self.attn_hyper_connection.combine_and_normalize(
++            hidden_states, residuals, self.mlp_hyper_connection.hc_norm
++        )
++        return self.mlp_hyper_connection.mix(
++            residual, normalized_input=normalized
++        )
+@@ -1737 +1772,13 @@
+-            if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
++            if (qwen_cp_moe_fp8_enabled()
++                and forward_batch.forward_mode.is_context_parallel_extend()
++                and forward_batch.attn_cp_metadata is not None):
++                hidden_states = qwen_cp_moe_fp8_transport(
++                    hidden_states, self.mlp.layer_id,
++                    max(forward_batch.attn_cp_metadata.per_rank_actual_token),
++                    get_parallel().attn_cp_size,
++                    (forward_batch.attn_cp_metadata.per_rank_logical_token
++                     or forward_batch.attn_cp_metadata.per_rank_actual_token)[
++                        get_parallel().attn_cp_rank
++                    ],
++                )
++            elif isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
+@@ -1773,0 +1821,9 @@
++        if qwen_gdn_cp_async_enabled():
++            from sglang.srt.runtime_context import get_server_args
++
++            args = get_server_args()
++            ceiling = max(args.chunked_prefill_size or 0, args.max_prefill_tokens or 0)
++            prepare_qwen_gdn_cp_workspace(
++                config.hidden_size,
++                (ceiling + get_parallel().tp_size - 1) // get_parallel().tp_size + 128,
++            )
+@@ -1787 +1843,13 @@
+-            hidden_states = self.linear_attn(hidden_states, forward_batch)
++            if (
++                qwen_gdn_cp_async_enabled()
++                and forward_batch.forward_mode.is_context_parallel_extend()
++                and forward_batch.attn_cp_metadata is not None
++            ):
++                projected = project_qwen_gdn_cp_input(
++                    hidden_states, forward_batch, self.linear_attn
++                )
++                hidden_states = self.linear_attn(
++                    hidden_states, forward_batch, projected_states=projected
++                )
++            else:
++                hidden_states = self.linear_attn(hidden_states, forward_batch)
+@@ -2027,0 +2096,2 @@
++        self.dflash_capture = False
++        self.dflash_layers_to_capture = frozenset()
+@@ -2139,0 +2210,7 @@
++            # DFLASH drafts are trained on the completed layer's stream mean,
++            # not the next layer's learned mix and not the widened MTP state.
++            if self.dflash_capture and i in self.dflash_layers_to_capture:
++                aux = hidden_states.unflatten(-1, (self.hc_count, self.hidden_size)).mean(-2)
++                if shards_rows:
++                    aux = cp_gather_after_forward(aux, forward_batch)
++                aux_hidden_states.capture(aux, owned=True)
+@@ -2169,0 +2247,2 @@
++        if self.dflash_capture:
++            return hidden_states, aux_hidden_states
+@@ -2213,0 +2293,3 @@
++        if self.dflash_capture:
++            # Let Qwen3VL pack aux states; leave the MTP return slot unused.
++            return model_output
+@@ -2275,0 +2358,11 @@
++
++    def set_dflash_layers_to_capture(self, layer_ids: list[int]):
++        if layer_ids is None or not layer_ids:
++            raise ValueError("Qwen4Exp DFLASH requires explicit target layer ids")
++        if list(layer_ids) != sorted(set(layer_ids)):
++            raise ValueError("Qwen4Exp DFLASH layer ids must be unique and increasing")
++        if any(i < self.model.start_layer or i >= self.model.end_layer for i in layer_ids):
++            raise ValueError("Qwen4Exp DFLASH capture layers must be on this pipeline rank")
++        self.capture_aux_hidden_states = True
++        self.model.dflash_capture = True
++        self.model.dflash_layers_to_capture = frozenset(layer_ids)
+@@ -2675,0 +2769,13 @@
++    @property
++    def routed_experts_weights_of_layer(self):
++        """Native EPLB moves routed expert parameters, including FP8 scales.
++
++        Use parameter aliases so the runner sees in-place updates; shared
++        expert, router and GDN parameters retain their existing placement.
++        """
++        return {
++            layer_id: self.model.layers[layer_id].mlp.get_moe_weights()
++            for layer_id in range(self.model.start_layer, self.model.end_layer)
++            if isinstance(self.model.layers[layer_id].mlp, Qwen2MoeSparseMoeBlock)
++        }
++
+--- a/python/sglang/srt/arg_groups/cp_tp_group_sharing_hook.py
++++ b/python/sglang/srt/arg_groups/cp_tp_group_sharing_hook.py
+@@ -52 +52 @@
+-    # Only GLM-5.3-Flash has these speculative paths ported.
++    # Qwen native MTP is restricted to PD prefill; GLM also supports DFLASH.
+@@ -54 +54,17 @@
+-        if model.hf_config.architectures[0] != "Glm5NextForConditionalGeneration":
++        if model.hf_config.architectures[0] == "Qwen4ExpForConditionalGeneration":
++            # Qwen owns CP split/gather in Qwen4ExpModel, including the widened
++            # HC states used by its native MTP. Only enable the PD prefill path:
++            # draft decoding/verification on a CP target is not covered here.
++            if (
++                cfg.disaggregation_mode != "prefill"
++                or cfg.speculative_algorithm.upper() not in ("EAGLE", "NEXTN")
++                or cfg.speculative_draft_model_path not in (None, cfg.model_path)
++                or cfg.speculative_eagle_topk not in (None, 1)
++                or cfg.speculative_num_steps != 1
++                or cfg.speculative_num_draft_tokens != 2
++            ):
++                raise ValueError(
++                    "Qwen CP-TP group sharing supports only native MTP "
++                    "1/1/2 on a PD prefill server."
++                )
++        elif model.hf_config.architectures[0] != "Glm5NextForConditionalGeneration":
+@@ -75,4 +91,19 @@
+-            # The MoE runs TP experts on rows gathered over the TP group.
+-            # Waterfill turns on DeepEP and EP after this hook.
+-            "ep-size > 1": view.ep_size > 1,
+-            "moe-a2a-backend": view.moe_a2a_backend != "none",
++            # The boundary gathers the same CP rows on every rank before MoE,
++            # then sums expert contributions before taking back the CP shard.
++            # With EP == TP, each rank owns whole experts (MoE TP == 1),
++            # preserving FP8 block scales even for narrow expert dimensions.
++            # Mixed EP/TP subgroups and other token-dispatch backends are not covered.
++            "ep-size not in (1, tp-size)": view.ep_size not in (1, cfg.tp_size),
++            # MegaMoE dispatches the local CP rows and returns complete rows.
++            # Its shared expert is replicated (Qwen2MoeSparseMoeBlock), and
++            # the ordinary boundary's on-rank contract owes no second sum.
++            # Only whole-expert EP over the same TP/CP group is covered here.
++            "moe-a2a-backend": view.moe_a2a_backend not in ("none", "megamoe"),
++            "MegaMoE requires EP=TP": (
++                view.moe_a2a_backend == "megamoe" and view.ep_size != cfg.tp_size
++            ),
++            "MegaMoE requires PD prefill without MTP": (
++                view.moe_a2a_backend == "megamoe"
++                and (cfg.disaggregation_mode != "prefill"
++                     or cfg.speculative_algorithm is not None)
++            ),
+--- a/python/sglang/srt/disaggregation/nixl/conn.py
++++ b/python/sglang/srt/disaggregation/nixl/conn.py
+@@ -44,0 +45 @@
++    should_send_replicated_state,
+@@ -54 +55 @@
+-from sglang.srt.runtime_context import get_device, get_schedule
++from sglang.srt.runtime_context import get_device, get_parallel, get_schedule
+@@ -636,0 +638,4 @@
++        # CP-TP sharing keeps complete KV heads on each CP rank, while decode
++        # owns a head shard. Pack that shard locally before direct-to-KV writes;
++        # no decode staging protocol or advertised topology changes are needed.
++        self._cp_slice_pack_buffers = []
+@@ -669,0 +675,23 @@
++            if (
++                get_parallel().enable_cp_tp_group_sharing
++                and get_device().device == "cuda"
++                and self.src_mem_kind == "VRAM"
++                and not self.is_mla_backend
++                and not self.is_hybrid_mla_backend
++                and self.pp_size == 1
++                and self.dcp_size == 1
++            ):
++                from sglang.srt.disaggregation.common.staging_buffer import (
++                    StagingBuffer,
++                )
++
++                # Bound scratch space independently of prompt length. A worker
++                # splits long cached prefixes and drains each write before reuse.
++                for _ in self.transfer_queues:
++                    buf = StagingBuffer(64 << 20, "cuda", self.kv_args.gpu_id)
++                    self._register_staging_memory(buf.get_ptr(), buf.get_size())
++                    self._cp_slice_pack_buffers.append(buf)
++                logger.info(
++                    "NIXL CP head-slice packing enabled: %d x 64 MiB",
++                    len(self._cp_slice_pack_buffers),
++                )
+@@ -1815,0 +1844,16 @@
++                            elif (
++                                self._cp_slice_pack_buffers
++                                and decode_tp_size == self.state_tp_size
++                                and not getattr(
++                                    self._cp_slice_pack_buffers[worker_index],
++                                    "nixl_poisoned",
++                                    False,
++                                )
++                            ):
++                                self.send_kvcache_slice_packed(
++                                    req.agent_name,
++                                    src_prefill_kv_indices,
++                                    chunked_dst_kv_indice,
++                                    self._cp_slice_pack_buffers[worker_index],
++                                    handles,
++                                )
+@@ -2464,0 +2509,78 @@
++    def send_kvcache_slice_packed(
++        self, peer_name, prefill_kv_indices, dst_kv_indices, pack_buffer, handles
++    ):
++        """Gather a CP rank's head slice, then coalesce direct-to-KV writes.
++
++        Unlike receiver staging this keeps bootstrap rank pairing unchanged.
++        Every posted handle belongs to the caller's failure barrier. Scratch
++        remains quarantined after an uncertain post or completion failure.
++        """
++        from sglang.srt.disaggregation.common.dcp_pack import try_pack_dcp_src
++
++        info = self.decode_kv_args_table[peer_name]
++        _, groups, num_regions, _ = self.prep_handle_slice_src
++        _, _, head_group = self.prep_handles_slice_dst[peer_name]
++        page_size = self.kv_args.page_size
++        sk, sv, dk, dv, layers = self.get_mha_kv_ptrs_with_pp(
++            self.kv_args.kv_data_ptrs, info.dst_kv_ptrs
++        )
++        src_ptrs = list(sk[:layers]) + list(sv[:layers])
++        dst_ptrs = list(dk[:layers]) + list(dv[:layers])
++        # The prepared slice path already requires uniform NHD slot geometry.
++        src_page_bytes = self.kv_args.kv_item_lens[0]
++        dst_page_bytes = info.dst_kv_item_len
++        if (
++            len(src_ptrs) != num_regions
++            or src_page_bytes != groups * dst_page_bytes
++            or dst_page_bytes % page_size
++            or len(prefill_kv_indices) != len(dst_kv_indices)
++        ):
++            raise ValueError("Invalid CP head-slice packing geometry")
++        token_bytes = dst_page_bytes // page_size
++        src_stride = src_page_bytes // page_size
++        max_pages = pack_buffer.get_size() // (num_regions * dst_page_bytes)
++        if max_pages < 1:
++            raise ValueError("CP head-slice pack buffer cannot hold one page")
++        adjusted_ptrs = [ptr + head_group * token_bytes for ptr in src_ptrs]
++        src_pages = np.asarray(prefill_kv_indices, dtype=np.int64)
++        dst_pages = np.asarray(dst_kv_indices, dtype=np.int64)
++        for start in range(0, len(src_pages), max_pages):
++            pages = src_pages[start : start + max_pages]
++            tokens = (
++                pages[:, None] * page_size + np.arange(page_size, dtype=np.int64)
++            ).reshape(-1)
++            packed = try_pack_dcp_src(
++                pack_buffer=pack_buffer,
++                kv_data_ptrs=adjusted_ptrs,
++                src_token_indices=tokens,
++                token_item_lens=[token_bytes] * num_regions,
++                src_token_item_lens=[src_stride] * num_regions,
++            )
++            if packed is None:
++                raise RuntimeError(
++                    "CP head-slice packing unexpectedly exceeded capacity"
++                )
++            packed_ptrs, _ = packed
++            # Set before posting: even a rejected post can leave a NIC read in
++            # flight. Retain the allocation and fall back to unpacked sends if
++            # completion cannot be proven, rather than overwrite its contents.
++            pack_buffer.nixl_poisoned = True
++            handle = self._send_kvcache_generic(
++                peer_name=peer_name,
++                src_data_ptrs=packed_ptrs,
++                dst_data_ptrs=dst_ptrs,
++                item_lens=[dst_page_bytes] * num_regions,
++                prefill_data_indices=np.arange(len(pages), dtype=np.int64),
++                dst_data_indices=dst_pages[start : start + len(pages)],
++                dst_gpu_id=info.gpu_id,
++                force_flat=True,
++                bypass_prepped=True,
++            )
++            handles.append(handle)
++            settled, failed = self._await_handles([handle], failure_seen=False)
++            if not settled or failed:
++                raise RuntimeError(
++                    "NIXL CP packed KV transfer did not complete successfully"
++                )
++            pack_buffer.nixl_poisoned = False
++
+@@ -3103,5 +3225,2 @@
+-                    if 0 in src_dims:
+-                        raise RuntimeError(
+-                            "Replicated Mamba PD state transfer currently requires "
+-                            "matching prefill/decode attention TP sizes"
+-                        )
++                    # Existing byte-block utility elects a single replicated-state writer.
++                    # Descriptor regression covers mixed replicated/GDN components.
+@@ -3199 +3318,2 @@
+-                if not self.is_mla_backend and src_tp_size != decode_tp_size:
++                qsa_replicated = st in (StateType.QSA_PENDING, StateType.QSA_COMPRESSED)
++                if not self.is_mla_backend and src_tp_size != decode_tp_size and not qsa_replicated:
+@@ -3202,0 +3323,15 @@
++                if qsa_replicated:
++                    if len(src_lens) != len(src_ptrs) or len(dst_lens) != len(dst_ptrs):
++                        raise RuntimeError("Replicated QSA pointer/item-length metadata is inconsistent")
++                    qsa_pairs = build_transfer_entry_pairs(
++                        src_lids, dst_lids, len(src_ptrs), len(dst_ptrs),
++                        allow_positional_fallback=self.pp_size == 1,
++                    )
++                    if any(src_lens[a] != dst_lens[b] for a, b in qsa_pairs):
++                        raise RuntimeError("Replicated QSA layout differs between mapped entries")
++                    if src_tp_size != decode_tp_size and not should_send_replicated_state(
++                        src_attn_tp_size=src_tp_size,
++                        dst_attn_tp_size=decode_tp_size,
++                        local_tp_rank_in_group=self.kv_args.engine_rank % src_tp_size,
++                    ):
++                        continue
+@@ -3204 +3339 @@
+-                    st == StateType.DSV4_REQUEST_STATE
++                    st in (StateType.DSV4_REQUEST_STATE, StateType.QSA_PENDING)
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -251,0 +252 @@
++    SGLANG_OPT_DEEPGEMM_MEGA_MOE_SM90_NATIVE_INTERMEDIATE = EnvBool(False)
+--- a/python/sglang/srt/models/qwen3_5.py
++++ b/python/sglang/srt/models/qwen3_5.py
+@@ -1119 +1119,5 @@
+-        output, _ = self.out_proj(core_attn_out)
++        output, _ = (
++            self._cp_peer_project(self.out_proj, core_attn_out, forward_batch)
++            if hasattr(self, "_cp_peer_project")
++            else self.out_proj(core_attn_out)
++        )

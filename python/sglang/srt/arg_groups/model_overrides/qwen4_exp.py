@@ -75,6 +75,22 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     )
 
     profile = parse_qsa_profile(hf_config)
+    if cfg.qsa_prefill_backend in ("flashmla_sparse_q8", "triton_fp8"):
+        platform = get_platform()
+        if not (platform.is_cuda and platform.is_sm90):
+            raise ValueError(
+                f"--qsa-prefill-backend {cfg.qsa_prefill_backend} requires CUDA SM90"
+            )
+        if cfg.kv_cache_dtype != "fp8_e4m3":
+            raise ValueError("QSA Q8KV8 prefill requires --kv-cache-dtype fp8_e4m3")
+        if profile is None:
+            raise ValueError("QSA Q8KV8 prefill requires compressed QSA")
+        if cfg.cuda_graph_backend_prefill in ("full", "breakable"):
+            raise ValueError(
+                "QSA Q8KV8 prefill requires --cuda-graph-backend-prefill disabled"
+            )
+        if cfg.cuda_graph_backend_prefill is None:
+            overrides["cuda_graph_backend_prefill"] = "disabled"
     if cfg.qsa_indexer_dtype == "fp8_e4m3":
         # fp8 scoring runs on TileLang fp8 GEMMs, validated on Hopper and Blackwell.
         platform = get_platform()

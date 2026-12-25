@@ -345,6 +345,8 @@ class StageDeclaration:
     attn_tp_gather: Optional[Callable] = None
     sum_impl: Optional[SumImplementation] = None
     row_transport: Optional[RowTransport] = None
+    # Compute gathers the CP input itself (e.g. quantized MoE transport).
+    gathers_attn_cp_input: bool = False
     # Only declarations participate in construction, never executable stages.
     previous: Optional[StageDeclaration] = None
     prepared_from: Optional[StageDeclaration] = None
@@ -440,6 +442,7 @@ def declare_attn(
     tp_group=SumGroup.ATTN_TP,
     attn_tp_gather=None,
     in_token_order=False,
+    gathers_attn_cp_input=False,
     sum_impl=None,
     row_transport=None,
 ):
@@ -458,6 +461,9 @@ def declare_attn(
         tp_group: Head partition; ATTN_TP by default, TP for full-TP consumers.
         attn_tp_gather: Implementation of the gather over attention TP into
             this stage, tried before the boundary's own (see StageDeclaration).
+        gathers_attn_cp_input: Compute owns the CP input gather and restores
+            sequence order after its row-wise projection. Requires shared
+            zigzag CP=TP>1 and token-order attention.
         in_token_order: Compute scans the whole sequence in token order. On a
             CP extend its input is gathered into that order, and the next
             stage's input completes the sum and takes this rank's shard back.
@@ -484,6 +490,7 @@ def declare_attn(
         tp_group=tp_group,
         attn_tp_gather=attn_tp_gather,
         in_token_order=in_token_order,
+        gathers_attn_cp_input=gathers_attn_cp_input,
         sum_impl=sum_impl,
         row_transport=row_transport,
     )
@@ -501,6 +508,7 @@ def declare_ffn(
     output_complete=False,
     sum_impl=None,
     row_transport=None,
+    gathers_attn_cp_input=False,
 ):
     """Declare a dense or MoE FFN independently of its compute module.
 
@@ -519,6 +527,8 @@ def declare_ffn(
             fused with a reduction it needs anyway; the exit then owes none.
         sum_impl: Model-specific implementation and deferral eligibility of
             the output sum. Cannot be combined with output_complete.
+        gathers_attn_cp_input: Compute gathers CP input rows internally, while
+            its full-row output and outstanding output reduction stay unchanged.
 
 
     Returns:
@@ -535,6 +545,7 @@ def declare_ffn(
         output_complete=output_complete,
         sum_impl=sum_impl,
         row_transport=row_transport,
+        gathers_attn_cp_input=gathers_attn_cp_input,
     )
 
 
@@ -675,8 +686,31 @@ def _resolve_stage(stage, variant, arrival, following=None, *, final_read=None):
             terminal_accepts_update=stage.terminal
             and takes_pending_update(final_read, stage.update),
         )
+        gathers_cp = (
+            stage.gathers_attn_cp_input and variant is BatchVariant.CONTEXT_PARALLEL
+        )
+        if gathers_cp:
+            parallel = get_parallel()
+            if (
+                not stage.sparse
+                or not parallel.enable_cp_tp_group_sharing
+                or parallel.attn_cp_size != parallel.tp_size
+                or TokenAxis.ATTN_CP in declaration.input.layout.sharded
+            ):
+                raise NotImplementedError(
+                    "compute-owned FFN CP gathering requires a full-TP sparse FFN"
+                )
         declaration = msgspec.structs.replace(
             declaration,
+            input=msgspec.structs.replace(
+                declaration.input,
+                gathered_by_compute=(
+                    declaration.input.gathered_by_compute
+                    | frozenset({TokenAxis.ATTN_CP})
+                    if gathers_cp
+                    else declaration.input.gathered_by_compute
+                ),
+            ),
             output=msgspec.structs.replace(
                 declaration.output,
                 sum_impl=_custom_sum(stage, variant, declaration.output.group),
@@ -725,6 +759,21 @@ def _resolve_stage(stage, variant, arrival, following=None, *, final_read=None):
         if get_parallel().attn_dp_size > 1:
             raise NotImplementedError("a token-order attention under attention DP")
         compute_rows = full
+    if stage.gathers_attn_cp_input and variant is BatchVariant.CONTEXT_PARALLEL:
+        parallel = get_parallel()
+        if (
+            stage.tp_group is not SumGroup.TP
+            or not stage.in_token_order
+            or not parallel.enable_cp_tp_group_sharing
+            or parallel.attn_cp_size != parallel.tp_size
+            or parallel.attn_cp_size <= 1
+            or parallel.attn_dp_size != 1
+            or parallel.cp_strategy != "zigzag"
+        ):
+            raise NotImplementedError(
+                "compute-owned token-order attention gathering requires shared zigzag CP=TP>1 and DP=1"
+            )
+        gathers = gathers | frozenset({TokenAxis.ATTN_CP})
     declaration = StageContract(
         InputContract(
             compute_rows,

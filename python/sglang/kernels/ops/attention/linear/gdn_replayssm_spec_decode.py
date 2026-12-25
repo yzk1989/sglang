@@ -39,12 +39,17 @@ mask, so this kernel is valid only for linear draft chains
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.utils import is_tf32_supported
 from sglang.srt.utils import is_gfx95_supported
+
+# Experimental Hopper launch tuning; read once, outside the serving hot path.
+_GDN_COMMIT_TILE_V32 = os.environ.get("SGLANG_GDN_COMMIT_TILE_V32", "0") == "1"
 
 _IS_GFX95 = is_gfx95_supported()
 
@@ -1299,6 +1304,18 @@ def commit_gdn_replayssm_circular(
     d_residual_buf = d_residual_cache if has_residual else d_cache
     k_residual_buf = k_residual_cache if has_residual else k_cache
     BV = min(triton.next_power_of_2(V), 64)
+    if (
+        _GDN_COMMIT_TILE_V32
+        and checkpoint_state.dtype == torch.bfloat16
+        and K == 128
+        and V == 128
+        and HV == 48
+        and max_cache_len == 16
+        and B >= 16
+    ):
+        # Smaller accumulator tiles reduce registers (230 -> 101 on SM90)
+        # without changing the four residual products or state-store order.
+        BV = 32
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
     if has_track:
         track_indices = mamba_track_indices

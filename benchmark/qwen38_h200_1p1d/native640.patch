@@ -1,0 +1,17 @@
+--- a/csrc/apis/sm90_mega.hpp
++++ b/csrc/apis/sm90_mega.hpp
+@@ -45 +45 @@
+-    DG_HOST_ASSERT(hidden % 512 == 0 and intermediate_hidden % 256 == 0);
++    DG_HOST_ASSERT(hidden % 512 == 0 and intermediate_hidden % 128 == 0);
+@@ -191 +191 @@
+-    DG_HOST_ASSERT(hidden % 512 == 0 and intermediate_hidden % 256 == 0);
++    DG_HOST_ASSERT(hidden % 512 == 0 and intermediate_hidden % 128 == 0);
+--- a/deep_gemm/include/deep_gemm/scheduler/sm90_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/scheduler/sm90_mega_moe.cuh
+@@ -50 +50 @@
+-    DG_STATIC_ASSERT(kNumL1BlockNs % 2 == 0, "L1 N block count must be even for 2-CTA cluster");
++    DG_STATIC_ASSERT(kTileTableClusterSize == 1 or kNumL1BlockNs % 2 == 0, "L1 N block count must be even for 2-CTA cluster");
+--- a/sgl_deep_gemm/__init__.py
++++ b/sgl_deep_gemm/__init__.py
+@@ -546,0 +547 @@
++SM90_NATIVE_INTERMEDIATE = True

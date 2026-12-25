@@ -159,6 +159,11 @@ class ExpertDistributionRecorder(ABC):
         yield
 
     @contextmanager
+    def with_select_experts_rows(self, start: int, count: int):
+        """Record only the CP-owned real rows of a routed input buffer."""
+        yield
+
+    @contextmanager
     def disable_this_region(self):
         yield
 
@@ -223,6 +228,7 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         self._current_forward_pass_id = Withable()
         self._current_layer_idx = Withable()
         self._current_debug_name = Withable()
+        self._current_select_experts_rows = None
         self._accumulator = _Accumulator.init_new(expert_location_metadata, rank)
         self._single_pass_gatherers = {
             k: _SinglePassGatherer.init_new(expert_location_metadata, rank)
@@ -241,6 +247,17 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
 
     def with_debug_name(self, debug_name):
         return self._current_debug_name.with_value(debug_name)
+
+    @contextmanager
+    def with_select_experts_rows(self, start: int, count: int):
+        if start < 0 or count < 0:
+            raise ValueError("Expert recording row bounds must be nonnegative")
+        previous = self._current_select_experts_rows
+        self._current_select_experts_rows = (start, count)
+        try:
+            yield
+        finally:
+            self._current_select_experts_rows = previous
 
     @contextmanager
     def with_forward_pass(self, forward_pass_id: int, forward_batch: ForwardBatch):
@@ -283,6 +300,12 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             )
 
     def on_select_experts(self, topk_ids: torch.Tensor):
+        bounds = self._current_select_experts_rows
+        if bounds is not None:
+            start, count = bounds
+            if start + count > topk_ids.shape[0]:
+                raise ValueError("CP expert recording rows exceed the routing buffer")
+            topk_ids = topk_ids[start : start + count]
         self._on_hook("on_select_experts", topk_ids=topk_ids)
 
     def get_current_pass_count_buffer(self, layer_idx: int):

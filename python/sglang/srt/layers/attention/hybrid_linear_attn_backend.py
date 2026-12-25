@@ -1547,14 +1547,71 @@ class HybridLinearAttnBackend(AttentionBackend):
         req_pool = self.linear_attn_backend.req_to_token_pool
         mamba_caches = req_pool.get_speculative_mamba2_params_all_layers()
 
-        # ReplaySSM-KDA: the accepted drafts live in the per-slot ring (written
-        # during verify); no intermediate_ssm is allocated. Replay the accepted
-        # prefix into `temporal` instead of scattering an intermediate state.
-        # dspark/dflash call this method directly; the generic spec_utils commit
-        # handles replayssm before reaching here (returns early), so this branch is
-        # only hit by the direct callers. Chain layout only (topk <= 1), so
-        # accept_lens == last_correct_step_indices + 1.
+        # Direct DFLASH/DSPARK callers bypass spec_utils' ReplaySSM commit.
+        # Their accepted chain lives in replay buffers, not intermediate_ssm.
+        # Chain layout (topk <= 1): accept_lens == last_correct_step_indices + 1.
         mamba_pool = req_pool.mamba_pool
+        if (
+            not getattr(mamba_pool, "replayssm_is_kda", False)
+            and getattr(mamba_pool, "replayssm_cache_base", None) is not None
+        ):
+            # DFLASH/DSPARK call this hook directly, bypassing spec_utils' GDN
+            # commit. Replay the accepted chain; intermediate_ssm is absent.
+            from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+                commit_gdn_replayssm_circular,
+                commit_gdn_replayssm_spec,
+            )
+
+            if req_pool_indices is None:
+                raise ValueError("GDN ReplaySSM commit requires request pool indices")
+            replay_indices = req_pool_indices[:request_number]
+            accept_lens = last_correct_step_indices + 1
+            commit_gdn_replayssm_spec(
+                write_pos=mamba_pool.replayssm_spec_write_pos,
+                cache_base=mamba_pool.replayssm_cache_base,
+                is_flush=mamba_pool.replayssm_is_flush,
+                num_accepted=accept_lens,
+                replay_indices=replay_indices,
+                max_cache_len=mamba_caches.replayssm_d.shape[-2],
+                max_spec_len=get_spec().speculative_num_draft_tokens,
+                fold_every_commit=mamba_caches.temporal.dtype != torch.float32,
+                null_block_id=-1,
+            )
+            commit_gdn_replayssm_circular(
+                checkpoint_state=mamba_caches.temporal,
+                d_cache=mamba_caches.replayssm_d,
+                k_cache=mamba_caches.replayssm_k,
+                g_cache=mamba_caches.replayssm_g,
+                d_residual_cache=mamba_caches.replayssm_rawv,
+                k_residual_cache=mamba_caches.replayssm_rawk,
+                state_batch_indices=state_indices_tensor,
+                replay_indices=replay_indices,
+                write_pos=mamba_pool.replayssm_spec_write_pos,
+                cache_base=mamba_pool.replayssm_cache_base,
+                is_flush=mamba_pool.replayssm_is_flush,
+                accept_lens=accept_lens,
+                mamba_track_indices=mamba_track_indices,
+                mamba_steps_to_track=mamba_steps_to_track,
+                null_block_id=-1,
+            )
+            for conv, window in zip(
+                mamba_caches.conv, mamba_caches.intermediate_conv_window
+            ):
+                fused_conv_window_scatter_with_mask(
+                    conv, window, state_indices_tensor,
+                    last_correct_step_indices, src_indices_raw,
+                )
+                if mamba_track_indices is not None:
+                    fused_conv_window_scatter_with_mask(
+                        conv, window, mamba_track_indices,
+                        mamba_steps_to_track, src_indices_raw,
+                    )
+            self._update_ple_state_after_mtp_verify(
+                state_indices_tensor, last_correct_step_indices,
+                mamba_track_indices, mamba_steps_to_track, src_indices_raw,
+            )
+            return
+
         if getattr(mamba_pool, "replayssm_is_kda", False):
             from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
                 commit_kda_replayssm_after_verify,

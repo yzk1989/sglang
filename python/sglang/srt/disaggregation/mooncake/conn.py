@@ -1987,6 +1987,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 req.dst_state_indices[i] if i < len(req.dst_state_indices) else []
             )
 
+            if (
+                st == StateType.QSA_PENDING
+                and not len(indices)
+                and not len(dst_indices)
+            ):
+                continue
             if st == StateType.MAMBA:
                 if (not src_dim_per_tensor or not dst_dim_per_tensor) and list(
                     src_item_lens
@@ -3274,14 +3280,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self.get_session_id().encode("ascii"),
             kv_indices.tobytes() if not is_dummy else b"",
             str(aux_index).encode("ascii") if not is_dummy else b"",
-            pack_int_lists(state_indices, "i")
-            if not is_dummy and state_indices
-            else b"",
+            (
+                pack_int_lists(state_indices, "i")
+                if not is_dummy and state_indices
+                else b""
+            ),
             str(required_dst_info_num).encode("ascii"),
             str(decode_prefix_len or 0).encode("ascii"),
-            np.asarray(device_kv_indices, dtype=np.int32).tobytes()
-            if not is_dummy and device_kv_indices is not None
-            else b"",
+            (
+                np.asarray(device_kv_indices, dtype=np.int32).tobytes()
+                if not is_dummy and device_kv_indices is not None
+                else b""
+            ),
         ]
 
 

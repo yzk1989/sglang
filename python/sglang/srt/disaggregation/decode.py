@@ -33,7 +33,6 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 import torch
 import torch.distributed as dist
-
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.disaggregation.base import KVPoll
@@ -239,9 +238,9 @@ class DecodeReqToTokenPool:
         # Indices of reqs that already have a req_pool_idx and will reuse
         # their existing slot (e.g. chunked prefill continuing across chunks).
         reusing = [i for i, r in enumerate(reqs) if r.kv.holds_kv]
-        assert all(reqs[i].kv.kv_allocated_len > 0 for i in reusing), (
-            "a reused row must carry allocated KV"
-        )
+        assert all(
+            reqs[i].kv.kv_allocated_len > 0 for i in reusing
+        ), "a reused row must carry allocated KV"
 
         need_size = len(reqs) - len(reusing)
         if need_size > len(self.free_slots):
@@ -864,17 +863,33 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             max_prefix_len = fill_len - self._swa_tail_len(fill_len)
         # Match and lock only reusable FULL KV. The entire SWA tail must be
         # freshly allocated, including when the prefix comes from L2/L3.
+        fresh_mamba = (
+            self.tree_cache.supports_mamba()
+            and not self.tree_cache.supports_swa()
+            and not self.scheduler.enable_decode_hicache
+        )
         result = match_kv_cache(
             req,
             self.tree_cache,
             req.origin_input_ids,
-            cow_mamba=self.tree_cache.supports_mamba(),
+            cow_mamba=self.tree_cache.supports_mamba() and not fresh_mamba,
             max_prefix_len=max_prefix_len,
+            pd_decode=fresh_mamba,
         )
-        req.lock = self.tree_cache.lock(result.last_device_node)
-        return self._build_decode_prefix_match(
+        req.lock = self.tree_cache.lock(
+            result.last_device_node,
+            skip_lock_components=(ComponentType.MAMBA,) if fresh_mamba else (),
+        )
+        match = self._build_decode_prefix_match(
             req, result, max_prefix_len=max_prefix_len
         )
+        logger.debug(
+            "Decode radix match: req=%s device=%d total=%d",
+            req.rid,
+            match.l1_prefix_len,
+            match.decode_prefix_len,
+        )
+        return match
 
     def _resolve_prefill_dp_rank(self, req: Req) -> Optional[int]:
         prefill_info = self.kv_manager.prefill_info_table.get(_bootstrap_addr(req))
@@ -1721,9 +1736,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 )
 
             def _qsa_pending_payload():
-                # Match the prefill request-pool row positionally; the two
-                # req_pool_idx values need not be equal.
-                return get_qsa_pending_state_indices(decode_req.req)
+                # Match absolute pending positions in this peer ring; request
+                # slots and verification capacities may differ across P/D.
+                return get_qsa_pending_state_indices(
+                    decode_req.req, self.token_to_kv_pool, seq_len
+                )
 
             def _swa_ring_payload():
                 # Mirror of prefill _swa_ring_payload using this side's req_pool_idx.
@@ -2256,9 +2273,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         req_pool_indices = self.req_to_token_pool.alloc([req])
 
-        assert req_pool_indices is not None, (
-            "req_pool_indices is full! There is a bug in memory estimation."
-        )
+        assert (
+            req_pool_indices is not None
+        ), "req_pool_indices is full! There is a bug in memory estimation."
 
         fill_len = self._pre_alloc_fill_len(req)
         req.kv.kv_committed_len = fill_len
@@ -2707,6 +2724,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             self.scheduler.batch_result_processor._maybe_update_reasoning_tokens(
                 decode_req.req, committed_output_id
             )
+        if self.tree_cache.supports_mamba():
+            # NIXL has populated the final state in this request's private slot.
+            decode_req.req.kv.mamba_cow_src_index = None
+            decode_req.req.kv.mamba_needs_clear = False
+            decode_req.req.mamba_branching_seqlen = None
         decode_req.req.cached_tokens = cached_tokens[0].item()
         # The prefill node already reported its prefix-cache hit in
         # cached_tokens[0]. Seed already_computed with it so that
@@ -2757,9 +2779,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 decode_req.req.logprob.output_token_ids_logprobs_val.append([])
                 decode_req.req.logprob.output_token_ids_logprobs_idx.append([])
         if decode_req.req.return_sampling_mask and not replayed_boundary:
-            assert output_token_sampling_mask_idx is not None, (
-                "sampling mask buffer disabled on decode side"
-            )
+            assert (
+                output_token_sampling_mask_idx is not None
+            ), "sampling mask buffer disabled on decode side"
             sampling_mask_len = int(output_token_sampling_mask_len[0].item())
             num_logprobs = (
                 sampling_mask_len

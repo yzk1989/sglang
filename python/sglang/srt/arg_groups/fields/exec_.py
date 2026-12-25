@@ -296,6 +296,21 @@ class ExecKernel(msgspec.Struct):
             choices=["auto", "cutedsl", "gemv", "torch"],
         ),
     ] = "auto"
+    qsa_prefill_backend: A[
+        str,
+        Arg(
+            help=(
+                "QSA prefill backend. 'auto' and 'triton' retain the existing path. "
+                "'flashmla_sparse_q8' is an experimental native Q8KV8 SM90 backend "
+                "for 256-dim compressed QSA with FP8 E4M3 KV cache; requires "
+                "eager prefill (--cuda-graph-backend-prefill disabled). "
+                "Quantizes Q and attention probabilities to FP8. "
+                "triton_fp8 reads separate FP8 pools directly, with dynamically "
+                "scaled Q and FP32 softmax/accumulation on SM90 (eager prefill)."
+            ),
+            choices=["auto", "triton", "flashmla_sparse_q8", "triton_fp8"],
+        ),
+    ] = "auto"
     dsa_prefill_backend: A[
         Optional[str],
         Arg(

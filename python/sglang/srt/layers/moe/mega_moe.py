@@ -447,6 +447,10 @@ def run_mega_routed_experts(
         f"--cuda-graph-max-bs-decode / --chunked-prefill-size accordingly"
     )
 
+    if _device_sm == 90:
+        intermediate_size = getattr(
+            experts, "_mega_moe_sm90_intermediate_size", intermediate_size
+        )
     mma_type = _mega_moe_mma_type(experts)
     buf = _get_mega_moe_symm_buffer(
         ep_group,

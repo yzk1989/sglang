@@ -20,7 +20,6 @@ from typing import (
 
 import msgspec
 import torch
-
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import CacheOperation
@@ -125,13 +124,13 @@ if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import HiCacheAck
     from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-    from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
-        BaseEvictionResult,
-    )
     from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
         PrefetchOperation,
     )
     from sglang.srt.mem_cache.pool_host import PoolEntry
+    from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
+        BaseEvictionResult,
+    )
     from sglang.srt.server_args import ServerArgs
 
 from sglang.srt.utils.rank_consensus_checker import rank_consensus
@@ -615,6 +614,34 @@ class UnifiedRadixCache(BasePrefixCache):
         if result is not None:
             return result
         return self._match_tree(params)
+
+    def match_prefix_for_pd_decode(self, params: MatchPrefixParams) -> MatchResult:
+        """Reuse device FULL KV without requiring a branching Mamba checkpoint.
+
+        PD always receives the final recurrent state from prefill. A missing
+        intermediate checkpoint therefore must not discard otherwise valid KV.
+        Keep SWA and HiCache on the component-validated path.
+        """
+        if (
+            not self.supports_mamba()
+            or self.supports_swa()
+            or self.cache_controller is not None
+        ):
+            return self.match_prefix(params)
+        # Keep normal splitting/actions; never CoW an old state over incoming PD state.
+        result = self._match_tree(replace(params, cow_mamba=False))
+        if self.disable:
+            return result
+        prefix_len, node, _ = self.tree_core.match_full_device_prefix(params.key)
+        return result._replace(
+            device_prefix_len=prefix_len,
+            last_device_node=node,
+            last_host_node=node,
+            best_match_node=node,
+            host_hit_length=0,
+            mamba_host_hit_length=0,
+            mamba_branching_seqlen=None,
+        )
 
     def _match_tree(self, params: MatchPrefixParams) -> MatchResult:
         if self.disable:

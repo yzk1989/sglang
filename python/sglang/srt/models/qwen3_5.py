@@ -980,6 +980,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        projected_states: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ):
         """
         Forward pass with three parts:
@@ -987,9 +988,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         2. Core attention (custom op)
         3. Output projection
         """
-        projected_states_qkvz, projected_states_ba = self._forward_input_proj(
-            hidden_states
-        )
+        if projected_states is None:
+            projected_states = self._forward_input_proj(hidden_states)
+        projected_states_qkvz, projected_states_ba = projected_states
 
         if _is_xpu and get_exec().mamba.linear_attn_backend == "intel_xpu":
             from sglang.srt.model_executor.forward_context import get_attn_backend

@@ -14,6 +14,7 @@
 """What each stage produces and needs, and the boundary steps chosen from those
 declarations."""
 
+import os
 from dataclasses import dataclass
 from functools import partial
 from typing import Callable, NamedTuple, Optional, Tuple
@@ -47,6 +48,7 @@ from sglang.srt.layers.layer_boundary.ops import (
     dp_cp_take_back_output,
     keep_output,
     moe_cp_take_back_output,
+    moe_cp_reduce_scatter_output,
     move_rows,
     residual_slice_output,
     tp_reduce_scatter,
@@ -100,6 +102,18 @@ def _cp_moves() -> CpMoves:
             reduce_scatter=attn_cp_reduce_scatter_output,
             reduce_scatter_group=lambda: get_parallel().attn_cp_group,
         )
+    if os.environ.get('SGLANG_QWEN_CP_RS', '0') == '1':
+        parallel = get_parallel()
+        if not (parallel.enable_cp_tp_group_sharing
+                and parallel.attn_cp_size == parallel.tp_size > 1
+                and parallel.attn_dp_size == parallel.moe_dp_size == 1
+                and parallel.cp_strategy == 'zigzag'):
+            raise ValueError('Qwen CP reduce-scatter needs shared CP=TP, zigzag and DP1')
+        from sglang.srt.layers.dp_attention import get_moe_cp_group
+        return CpMoves(gather=_then_moe_cp_gather,
+                       take_back=moe_cp_take_back_output,
+                       reduce_scatter=moe_cp_reduce_scatter_output,
+                       reduce_scatter_group=get_moe_cp_group)
     return CpMoves(
         gather=_then_moe_cp_gather,
         take_back=moe_cp_take_back_output,

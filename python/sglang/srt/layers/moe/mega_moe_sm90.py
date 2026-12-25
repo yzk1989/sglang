@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.models.deepseek_common.utils import _device_sm
 
 if TYPE_CHECKING:
@@ -133,6 +134,62 @@ def build_sm90_mega_moe_experts_weights(experts) -> None:
         f"w2 scale K groups mismatch: got {w2_sf_fp32.shape[2]}, "
         f"expected {expected_k_groups_2} (k2={k2}, group_k={scale_group_k})"
     )
+
+    # Legacy DeepGEMM checks the per-token scale size as TMA-aligned even
+    # though the scale pool is MN-major. Its compatibility path pads the
+    # intermediate width to 256. The fixed build retains the native width
+    # and checks the actual MN-major column stride instead.
+    intermediate = n1 // 2
+    native_intermediate = (
+        envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_SM90_NATIVE_INTERMEDIATE.get()
+    )
+    if native_intermediate:
+        import deep_gemm
+
+        if not getattr(deep_gemm, "SM90_NATIVE_INTERMEDIATE", False):
+            raise RuntimeError(
+                "Native SM90 intermediate requires the scale-layout-fixed DeepGEMM build"
+            )
+    padded_intermediate = (
+        intermediate if native_intermediate else (intermediate + 255) // 256 * 256
+    )
+    if padded_intermediate != intermediate:
+        assert intermediate % 128 == 0
+        pad_groups = padded_intermediate // 128
+        padded_w13 = w13.new_zeros((num_groups, 2 * padded_intermediate, k1))
+        padded_w13[:, :intermediate] = w13[:, :intermediate]
+        padded_w13[:, padded_intermediate : padded_intermediate + intermediate] = w13[
+            :, intermediate:
+        ]
+        padded_sf13 = w13_sf_fp32.new_ones(
+            (num_groups, 2 * pad_groups, expected_k_groups_1)
+        )
+        original_groups = intermediate // 128
+        padded_sf13[:, :original_groups] = w13_sf_fp32[:, :original_groups]
+        padded_sf13[:, pad_groups : pad_groups + original_groups] = w13_sf_fp32[
+            :, original_groups:
+        ]
+        padded_w2 = w2.new_zeros((num_groups, n2, padded_intermediate))
+        padded_w2[:, :, :intermediate] = w2
+        padded_sf2 = w2_sf_fp32.new_ones((num_groups, expected_n_groups_2, pad_groups))
+        padded_sf2[:, :, :original_groups] = w2_sf_fp32
+        w13, w13_sf_fp32 = padded_w13, padded_sf13
+        w2, w2_sf_fp32 = padded_w2, padded_sf2
+        experts.w13_weight_scale_inv.data = w13_sf_fp32
+        experts.w2_weight.data = w2
+        experts.w2_weight_scale_inv.data = w2_sf_fp32
+    experts._mega_moe_sm90_intermediate_size = padded_intermediate
+    if native_intermediate and not getattr(
+        build_sm90_mega_moe_experts_weights, "_native_logged", False
+    ):
+        import logging
+
+        logging.getLogger(__name__).info(
+            "SM90 MegaMoE native intermediate: logical=%d physical=%d; scale pool is MN-major",
+            intermediate,
+            padded_intermediate,
+        )
+        build_sm90_mega_moe_experts_weights._native_logged = True
 
     w13_interleaved = _interleave_l1_weight_only(w13)
     experts.w13_weight.data = w13_interleaved

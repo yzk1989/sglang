@@ -27,6 +27,11 @@ from sglang.srt.layers.attention.linear.utils import (
     select_verify_intermediate_state_indices,
 )
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+from sglang.srt.layers.cp.qwen_moe_fp8_transport import (
+    qwen_cp_moe_fp8_enabled,
+    qwen_cp_moe_fp8_transport,
+    register_qwen_cp_moe_fp8_layer,
+)
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_shard_hidden_states,
@@ -39,6 +44,11 @@ from sglang.srt.layers.dp_attention import (
     dp_scatter,
     is_allocation_symmetric,
     is_dp_attention_enabled,
+)
+from sglang.srt.layers.cp.qwen_gdn_async_projection import (
+    prepare_qwen_gdn_cp_workspace,
+    project_qwen_gdn_cp_input,
+    qwen_gdn_cp_async_enabled,
 )
 from sglang.srt.layers.hyperconnection import (
     GatedResidual,
@@ -1481,6 +1491,7 @@ def _linear_attn_options():
             SumGroup.TP if linear_attn_parallel_group() == "tp" else SumGroup.ATTN_TP
         ),
         in_token_order=True,
+        gathers_attn_cp_input=qwen_gdn_cp_async_enabled(),
     )
 
 
@@ -1506,6 +1517,7 @@ def _qwen4_exp_stage_facts(config, layer_id, *, residual=None, linear_attention=
         declare_ffn(
             sparse=sparse,
             next_layer_sparse=sparse,
+            gathers_attn_cp_input=sparse and qwen_cp_moe_fp8_enabled(),
             read=residual.ffn_readout,
             update=residual.ffn_update,
         ),
@@ -1600,6 +1612,9 @@ class Qwen4ExpLayerExtensionMixin:
             linear_attention=linear_attention,
         )
 
+        if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
+            register_qwen_cp_moe_fp8_layer(self.mlp)
+
         from sglang.srt.layers.moe.qwen4_decode import prepare_qwen4_decode_comm
 
         self._decode_moe_comm = (
@@ -1616,7 +1631,8 @@ class Qwen4ExpLayerExtensionMixin:
             norms
             if get_parallel().attn_dp_size == 1
             and get_parallel().attn_cp_size == 1
-            and get_parallel().moe_ep_size == 1
+            and (get_parallel().moe_ep_size == 1
+                 or self.attn_hyper_connection._hc_fuse_norm)
             and not get_attn_tp_context().input_scattered
             and get_moe_a2a_backend().is_none()
             else None
@@ -1734,7 +1750,19 @@ class Qwen4ExpLayerExtensionMixin:
                 hidden_states, forward_batch, already_reduced=True
             )
         with self.ffn_boundary.exit(forward_batch) as ffn_exit:
-            if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
+            if (qwen_cp_moe_fp8_enabled()
+                and forward_batch.forward_mode.is_context_parallel_extend()
+                and forward_batch.attn_cp_metadata is not None):
+                hidden_states = qwen_cp_moe_fp8_transport(
+                    hidden_states, self.mlp.layer_id,
+                    max(forward_batch.attn_cp_metadata.per_rank_actual_token),
+                    get_parallel().attn_cp_size,
+                    (forward_batch.attn_cp_metadata.per_rank_logical_token
+                     or forward_batch.attn_cp_metadata.per_rank_actual_token)[
+                        get_parallel().attn_cp_rank
+                    ],
+                )
+            elif isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
                 hidden_states = self.mlp(
                     hidden_states,
                     forward_batch,
@@ -1771,6 +1799,15 @@ class Qwen4ExpLinearDecoderLayer(
         self._init_qwen4_exp_layer_extensions(
             config, layer_id, quant_config, prefix, linear_attention=True
         )
+        if qwen_gdn_cp_async_enabled():
+            from sglang.srt.runtime_context import get_server_args
+
+            args = get_server_args()
+            ceiling = max(args.chunked_prefill_size or 0, args.max_prefill_tokens or 0)
+            prepare_qwen_gdn_cp_workspace(
+                config.hidden_size,
+                (ceiling + get_parallel().tp_size - 1) // get_parallel().tp_size + 128,
+            )
 
     def forward(
         self,
@@ -1784,7 +1821,19 @@ class Qwen4ExpLinearDecoderLayer(
         )
 
         if not forward_batch.forward_mode.is_idle():
-            hidden_states = self.linear_attn(hidden_states, forward_batch)
+            if (
+                qwen_gdn_cp_async_enabled()
+                and forward_batch.forward_mode.is_context_parallel_extend()
+                and forward_batch.attn_cp_metadata is not None
+            ):
+                projected = project_qwen_gdn_cp_input(
+                    hidden_states, forward_batch, self.linear_attn
+                )
+                hidden_states = self.linear_attn(
+                    hidden_states, forward_batch, projected_states=projected
+                )
+            else:
+                hidden_states = self.linear_attn(hidden_states, forward_batch)
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         return self._run_ffn_stage(hidden_states, forward_batch)
@@ -2025,6 +2074,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         super().__init__(config, quant_config, prefix, is_nextn)
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
+        self.dflash_capture = False
+        self.dflash_layers_to_capture = frozenset()
         self.has_ple = any(
             self.layers[layer_id].ple is not None
             for layer_id in range(self.start_layer, self.end_layer)
@@ -2137,6 +2188,13 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     ),
                 )
 
+            # DFLASH drafts are trained on the completed layer's stream mean,
+            # not the next layer's learned mix and not the widened MTP state.
+            if self.dflash_capture and i in self.dflash_layers_to_capture:
+                aux = hidden_states.unflatten(-1, (self.hc_count, self.hidden_size)).mean(-2)
+                if shards_rows:
+                    aux = cp_gather_after_forward(aux, forward_batch)
+                aux_hidden_states.capture(aux, owned=True)
             normalized_input = norms.output
 
         if breakable_ple:
@@ -2167,6 +2225,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 if capture is not None and capture.need_capture()
                 else None
             )
+        if self.dflash_capture:
+            return hidden_states, aux_hidden_states
         if not forward_batch.forward_mode.is_idle():
             return hidden_states, hc_hidden_states
 
@@ -2210,6 +2270,9 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
             pp_proxy_tensors=pp_proxy_tensors,
         )
         if isinstance(model_output, PPProxyTensors):
+            return model_output
+        if self.dflash_capture:
+            # Let Qwen3VL pack aux states; leave the MTP return slot unused.
             return model_output
         if isinstance(model_output, tuple):
             hidden_states, self.last_hc_hidden_states = model_output
@@ -2273,6 +2336,17 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         if hc_hidden_states is not None and isinstance(output, LogitsProcessorOutput):
             output.hidden_states = hc_hidden_states
         return output
+
+    def set_dflash_layers_to_capture(self, layer_ids: list[int]):
+        if layer_ids is None or not layer_ids:
+            raise ValueError("Qwen4Exp DFLASH requires explicit target layer ids")
+        if list(layer_ids) != sorted(set(layer_ids)):
+            raise ValueError("Qwen4Exp DFLASH layer ids must be unique and increasing")
+        if any(i < self.model.start_layer or i >= self.model.end_layer for i in layer_ids):
+            raise ValueError("Qwen4Exp DFLASH capture layers must be on this pipeline rank")
+        self.capture_aux_hidden_states = True
+        self.model.dflash_capture = True
+        self.model.dflash_layers_to_capture = frozenset(layer_ids)
 
     def _load_qwen4_exp_ple_buffer(
         self,
@@ -2672,6 +2746,19 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 module.finalize_fused_in_proj()
 
         return loaded_params
+
+    @property
+    def routed_experts_weights_of_layer(self):
+        """Native EPLB moves routed expert parameters, including FP8 scales.
+
+        Use parameter aliases so the runner sees in-place updates; shared
+        expert, router and GDN parameters retain their existing placement.
+        """
+        return {
+            layer_id: self.model.layers[layer_id].mlp.get_moe_weights()
+            for layer_id in range(self.model.start_layer, self.model.end_layer)
+            if isinstance(self.model.layers[layer_id].mlp, Qwen2MoeSparseMoeBlock)
+        }
 
     def precompile_kernels_after_loading(self) -> None:
         from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics

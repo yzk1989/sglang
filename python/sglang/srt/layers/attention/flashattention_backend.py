@@ -279,11 +279,21 @@ class FlashAttentionBackend(AttentionBackend):
         self.fa_impl_ver = fa_impl_ver
         device_capability = get_device_capability()
         if self.fa_impl_ver == 3:
-            from sgl_kernel.flash_attn import (
-                flash_attn_varlen_func,
-                flash_attn_with_kvcache,
-                get_scheduler_metadata,
-            )
+            try:
+                from sgl_kernel.flash_attn import (
+                    flash_attn_varlen_func,
+                    flash_attn_with_kvcache,
+                    get_scheduler_metadata,
+                )
+            except ModuleNotFoundError as exc:
+                if exc.name != "sgl_kernel.flash_attn":
+                    raise
+                # FA3 is a separate distribution in newer kernel environments.
+                from sgl_fa3 import (
+                    flash_attn_varlen_func,
+                    flash_attn_with_kvcache,
+                    get_scheduler_metadata,
+                )
 
             self._get_scheduler_metadata = get_scheduler_metadata
             self._get_fa_runtime_policy = None

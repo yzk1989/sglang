@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+import os
+
 from typing import Optional, Tuple
 
 import torch
@@ -38,6 +41,8 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
 # top-k is per row, so tiling rows does not change the selection.
+_QSA_VERIFY_SHARED_KEYS = os.environ.get("SGLANG_QSA_VERIFY_SHARED_KEYS") == "1"
+
 _QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
 
 
@@ -282,6 +287,7 @@ class QSAIndexer(MultiPlatformOp):
             logical_positions=logical_positions,
             compress_ratio=self.compress_ratio,
             is_extend=is_extend,
+            ring_size=metadata.token_to_kv_pool.qsa_pending_ring_size,
         )
 
     def _group_ring_slots(
@@ -292,6 +298,7 @@ class QSAIndexer(MultiPlatformOp):
             group_end_positions=group_end_positions,
             sequence_ids=sequence_ids,
             compress_ratio=self.compress_ratio,
+            ring_size=metadata.token_to_kv_pool.qsa_pending_ring_size,
         )
 
     def update_key_state_and_compress(
@@ -545,6 +552,7 @@ class QSAIndexer(MultiPlatformOp):
         query_positions: torch.Tensor,
         sequence_lengths: torch.Tensor,
         defer_expansion: bool = False,
+        verify_query_width: int = 1,
     ) -> torch.Tensor:
         # fast_topk (k = 512) writes 0..length-1 for rows that fit k without reading
         # their scores, and never reads past a row's length.
@@ -553,14 +561,42 @@ class QSAIndexer(MultiPlatformOp):
             and self.block_topk == 512
             and not is_batch_invariant_mode_enabled()
         )
-        logits = qsa_mqa_decode(
-            q,
-            compressed_cache,
-            compressed_page_table,
-            compressed_lengths,
-            max_model_len,
-            min_scored_len=self.block_topk if use_fast_topk else 0,
-        )
+        if (
+            _QSA_VERIFY_SHARED_KEYS
+            and verify_query_width in (4, 8)
+            and q.is_cuda
+            and q.shape[0] > 0
+            and q.shape[0] % verify_query_width == 0
+            and q.shape[1] in (8, 16, 32)
+            and q.shape[2] in (64, 128, 256)
+            and q.dtype == compressed_cache.dtype == torch.float8_e4m3fn
+            and compressed_cache.is_contiguous()
+        ):
+            from sglang.srt.layers.attention.qsa.verify_shared_keys import qsa_verify_shared_keys
+
+            if not getattr(self, "_shared_keys_logged", False):
+                logging.getLogger(__name__).info(
+                    "QSA verify shared-K active: width=%s rows=%s heads=%s dim=%s",
+                    verify_query_width, *q.shape,
+                )
+                self._shared_keys_logged = True
+            logits = qsa_verify_shared_keys(
+                q, compressed_cache, compressed_page_table, compressed_lengths,
+                max_model_len, min_scored_len=self.block_topk if use_fast_topk else 0,
+                ctas=8,
+                # Larger head tiles cost registers; split width8 into two groups
+                # for 32 heads, while keeping each group within one request.
+                query_group_size=(4 if q.shape[1] == 32 else verify_query_width),
+            )
+        else:
+            logits = qsa_mqa_decode(
+                q,
+                compressed_cache,
+                compressed_page_table,
+                compressed_lengths,
+                max_model_len,
+                min_scored_len=self.block_topk if use_fast_topk else 0,
+            )
         if use_fast_topk:
             # Decode rows start at zero, so compressed lengths double as row lengths;
             # skip the generic zero-fill + subtract.
@@ -785,6 +821,9 @@ class QSAIndexer(MultiPlatformOp):
                 logical_positions,
                 indexer_metadata.get_seqlens_int32(),
                 defer_expansion=q.is_cuda and indexer_metadata.defer_block_expansion,
+                verify_query_width=(
+                    int(forward_batch.spec_info.draft_token_num) if is_target_verify else 1
+                ),
             )
 
         compressed_keys, row_starts, row_ends, sequence_lengths = (

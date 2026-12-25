@@ -139,12 +139,27 @@ def get_dsa_seed_metadata_dim(hf_config) -> int:
     return get_dsa_mtp_topk_width(hf_config)
 
 
-def get_qsa_pending_state_indices(req: Req) -> np.ndarray:
-    """Return the request-pool row that owns a QSA pending-state ring."""
+def get_qsa_pending_state_indices(req: Req, pool, seq_len: int) -> np.ndarray:
+    """Map the unfinished compression group to this peer's physical ring rows.
+
+    Completed groups already live in the compressed cache. Only the remaining
+    raw keys and RoPE coordinates are needed to extend the prompt. Address by
+    absolute token position, allowing P without speculation and D with a wider
+    verification ring to exchange the same logical rows positionally.
+    """
     req_pool_idx = req.kv.req_pool_idx
     if req_pool_idx is None:
         raise ValueError("QSA pending-state transfer requires an allocated request row")
-    return np.array([int(req_pool_idx)], dtype=np.int32)
+    ratio = int(pool.qsa_compress_ratio)
+    capacity = int(pool.qsa_pending_ring_size)
+    if seq_len < 0 or ratio <= 0 or capacity < ratio or capacity % ratio:
+        raise ValueError("Invalid QSA pending ring geometry or sequence length")
+    start = seq_len - seq_len % ratio
+    positions = np.arange(start, seq_len, dtype=np.int64)
+    rows = int(req_pool_idx) * capacity + positions % capacity
+    if len(rows) and rows[-1] > np.iinfo(np.int32).max:
+        raise ValueError("QSA pending-state row exceeds int32 transfer addressing")
+    return rows.astype(np.int32)
 
 
 class DisaggregationMode(Enum):
@@ -227,9 +242,11 @@ def _poll_with_failure_injection(pollers) -> List[int]:
 def _poll_with_failure_injection_pp(pollers) -> List[int]:
     if (failure_prob := envs.SGLANG_TEST_DISAGG_FAILURE_PROB.get()) > 0:
         return [
-            int(KVPoll.Failed)
-            if random.random() < failure_prob
-            else int(poller.poll_pp_consensus())
+            (
+                int(KVPoll.Failed)
+                if random.random() < failure_prob
+                else int(poller.poll_pp_consensus())
+            )
             for poller in pollers
         ]
     return [int(poller.poll_pp_consensus()) for poller in pollers]

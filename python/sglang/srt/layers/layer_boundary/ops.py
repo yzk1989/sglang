@@ -467,6 +467,36 @@ def dp_cp_take_back_output(
     return local_hidden_states, residual
 
 
+def moe_cp_reduce_scatter_output(hidden_states, residual, forward_batch):
+    """Reduce padded rank-major MoE rows, then trim this CP rank's padding.
+
+    Zigzag sequence order is already encoded in each rank's contiguous block;
+    this operation never applies the interleave token-order conversion.
+    """
+    from sglang.srt.layers.dp_attention import get_moe_cp_group
+    group = get_moe_cp_group()
+    rows = moe_cp_gathered_rows(forward_batch)
+    if rows is None or group.world_size <= 1:
+        raise RuntimeError('MoE CP reduce-scatter requires an active CP batch')
+    width = max(rows)
+    if hidden_states.shape[0] != width * group.world_size:
+        raise ValueError('MoE CP output does not match padded rank-major rows')
+    from sglang.srt.layers.cp.qwen_static_expert_placement import current_phase_flags
+    if not (current_phase_flags() & 32) or width * group.world_size < 8192:
+        complete = group.all_reduce(hidden_states)
+        local = complete.tensor_split(group.world_size)[group.rank_in_group]
+    else:
+        local = hidden_states.new_empty((width, *hidden_states.shape[1:]))
+        group.reduce_scatter_tensor(local, hidden_states.contiguous())
+        if not getattr(moe_cp_reduce_scatter_output, '_logged', False):
+            import logging
+            logging.getLogger(__name__).info(
+                'Qwen rank-major FFN ReduceScatter active: global_rows=%s local_rows=%s rank=%s',
+                hidden_states.shape[0], rows[group.rank_in_group], group.rank_in_group)
+            moe_cp_reduce_scatter_output._logged = True
+    return local[:rows[group.rank_in_group]], residual
+
+
 def moe_cp_take_back_output(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,

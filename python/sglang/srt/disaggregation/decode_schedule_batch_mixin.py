@@ -5,10 +5,10 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, List
 
 import torch
-
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.runtime_context import mamba_cache_chunk_size
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.utils.common import async_h2d
 
@@ -108,11 +108,45 @@ class ScheduleBatchDisaggregationDecodeMixin:
             self.model_config.vocab_size,
         )
 
+    def _checkpoint_transferred_mamba(self: ScheduleBatch) -> None:
+        """Snapshot the received prompt state before publishing PD's KV prefix.
+
+        PREBUILT has no local prefill forward to fill a Mamba tracking slot.
+        Without this snapshot extra_buffer truncates every cache insertion to
+        zero. Only aligned endpoints can name this state without replay.
+        """
+        pool = self.req_to_token_pool
+        if (
+            self.tree_cache.disable
+            or not self.tree_cache.supports_mamba()
+            or not pool.enable_mamba_extra_buffer
+        ):
+            return
+        grid = max(self.tree_cache.page_size, mamba_cache_chunk_size())
+        reqs = [req for req in self.reqs if req.extend_end % grid == 0]
+        if not reqs:
+            return
+        sources = torch.stack([req.kv.mamba_pool_idx for req in reqs])
+        destinations = torch.stack(
+            [
+                req.kv.mamba_ping_pong_track_buffer[req.kv.mamba_last_track_idx]
+                for req in reqs
+            ]
+        )
+        pool.copy_mamba_state(
+            pool.translate_mamba_indices(sources),
+            pool.translate_mamba_indices(destinations),
+        )
+        for req in reqs:
+            req.kv.mamba_prev_track_seqlen = None
+            req.kv.mamba_last_track_seqlen = req.extend_end
+
     def process_prebuilt(
         self: ScheduleBatch,
         future_map: FutureMap,
     ):
         """Assign the buffered last input id to schedule batch"""
+        self._checkpoint_transferred_mamba()
         last_tokens: List[int] = []
         for req in self.reqs:
             last_tokens.append(req.output_ids[-1])

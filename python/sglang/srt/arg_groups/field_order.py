@@ -213,6 +213,7 @@ POSITIONAL_FIELD_ORDER = (
     "fp8_gemm_runner_backend",
     "fp4_gemm_runner_backend",
     "bf16_gemm_backend",
+    "qsa_prefill_backend",
     "dsa_prefill_backend",
     "dsv4_prefill_backend",
     "dsa_decode_backend",

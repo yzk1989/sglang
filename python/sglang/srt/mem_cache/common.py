@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional, cast
 
 import numpy as np
 import torch
-
 from sglang.kernels.ops.memory.common import (
     _get_last_loc_safe_kernel as _get_last_loc_safe_kernel,
 )
@@ -224,12 +223,16 @@ def match_kv_cache(
     *,
     cow_mamba: bool = False,
     max_prefix_len: Optional[int] = None,
+    pd_decode: bool = False,
 ) -> MatchResult:
     """Match token_ids against tree_cache and adopt the hit as req's prefix."""
     if token_ids is None:
         token_ids = req.origin_input_ids + req.output_ids
 
-    match_result = tree_cache.match_prefix(
+    match = (
+        tree_cache.match_prefix_for_pd_decode if pd_decode else tree_cache.match_prefix
+    )
+    match_result = match(
         MatchPrefixParams(
             key=_req_radix_key(tree_cache, req, token_ids, max_prefix_len),
             cow_mamba=cow_mamba,

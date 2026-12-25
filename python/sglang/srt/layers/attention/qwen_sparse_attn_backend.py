@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from copy import copy
 from functools import lru_cache
 from typing import Dict, Optional, Tuple
@@ -224,6 +225,18 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     def __init__(self, runner=None) -> None:
         self.runner = runner
+        self.qsa_prefill_backend = getattr(
+            getattr(runner, "server_args", None), "qsa_prefill_backend", "auto"
+        )
+        self._q8kv8_workspace = None
+        # Experimental native FP8 QSA decode/verify; independent of indexer dtype.
+        self._qsa_decode_fp8 = os.environ.get("SGLANG_QSA_DECODE_FP8", "0") == "1"
+        self._qsa_fp8_workspace = None
+        self._qsa_fp8_capture = os.environ.get("SGLANG_QSA_FP8_CAPTURE_DIR")
+        if self._qsa_decode_fp8 and (
+            not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9
+        ):
+            raise ValueError("SGLANG_QSA_DECODE_FP8 requires CUDA SM90")
         self.token_to_kv_pool = getattr(runner, "token_to_kv_pool", None)
         self._fused_kv_pool_eligible = self._supports_fused_kv_pool(
             self.token_to_kv_pool
@@ -289,13 +302,11 @@ class QwenSparseAttnBackend(AttentionBackend):
                 "Qwen QSA target verification supports only speculative_eagle_topk=1"
             )
         draft_tokens = int(getattr(spec_info, "draft_token_num", 0) or 0)
-        if draft_tokens > self.compress_ratio:
-            # The pending-group ring keys state by position % ratio; a verify
-            # window wider than the ratio would collide within one forward.
+        capacity = self.token_to_kv_pool.qsa_pending_ring_size
+        if draft_tokens + self.compress_ratio - 1 > capacity:
             raise NotImplementedError(
-                "Qwen QSA requires speculative_num_draft_tokens <= the QSA "
-                f"compress ratio ({self.compress_ratio}): the pending "
-                f"index-key ring holds one group; got {draft_tokens}"
+                f"QSA verify width {draft_tokens} needs a pending ring of at least "
+                f"{draft_tokens + self.compress_ratio - 1} slots; pool has {capacity}"
             )
 
     @staticmethod
@@ -735,6 +746,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 logical_positions=ring_logical_positions,
                 compress_ratio=self.compress_ratio,
                 is_extend=group_member_rows is not None,
+                ring_size=self.token_to_kv_pool.qsa_pending_ring_size,
             )
             if write_locs.numel():
                 if group_member_rows is not None:
@@ -752,6 +764,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                         group_end_positions=group_positions.long(),
                         sequence_ids=group_sequence_ids.long(),
                         compress_ratio=self.compress_ratio,
+                        ring_size=self.token_to_kv_pool.qsa_pending_ring_size,
                     )
         indexer_metadata = QSAIndexerMetadata(
             sequence_lengths=sequence_lengths,
@@ -1180,6 +1193,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 logical_positions=current_positions,
                 compress_ratio=ratio,
                 is_extend=False,
+                ring_size=pool.qsa_pending_ring_size,
             )
         )
         metadata.graph_ring_group_locs.copy_(
@@ -1188,6 +1202,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 group_end_positions=current_positions,
                 sequence_ids=metadata.token_to_batch_idx.long(),
                 compress_ratio=ratio,
+                ring_size=pool.qsa_pending_ring_size,
             ).to(torch.int32)
         )
 
@@ -1456,6 +1471,42 @@ class QwenSparseAttnBackend(AttentionBackend):
             new_kv=(k, v, loc, width),
         )
 
+    def _forward_q8kv8_prefill(
+        self, q, layer, slot_table, indices, cu_q, kv_lens, context_lens
+    ):
+        if self.qsa_prefill_backend == "triton_fp8":
+            from sglang.srt.layers.attention.qsa.q8kv8_prefill_direct import (
+                sparse_qsa_fp8_paged_prefill,
+            )
+
+            pool = self.token_to_kv_pool
+            return sparse_qsa_fp8_paged_prefill(
+                q,
+                pool.get_key_buffer(layer.layer_id),
+                pool.get_value_buffer(layer.layer_id),
+                slot_table,
+                indices,
+                cu_q,
+                kv_lens,
+                layer.scaling,
+            )
+        from sglang.srt.layers.attention.qsa.q8kv8_prefill import QSAQ8KV8Workspace
+
+        if self._q8kv8_workspace is None:
+            self._q8kv8_workspace = QSAQ8KV8Workspace()
+        pool = self.token_to_kv_pool
+        return self._q8kv8_workspace.forward(
+            q,
+            pool.get_key_buffer(layer.layer_id),
+            pool.get_value_buffer(layer.layer_id),
+            slot_table,
+            indices,
+            cu_q,
+            kv_lens,
+            layer.scaling,
+            context_lens=context_lens,
+        )
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1523,6 +1574,22 @@ class QwenSparseAttnBackend(AttentionBackend):
             forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(0),
             (1, 0),
         ).contiguous()
+        if (
+            getattr(self, "qsa_prefill_backend", "auto")
+            in ("flashmla_sparse_q8", "triton_fp8")
+            and save_kv_cache
+        ):
+            metadata = self._resolve_metadata(forward_batch)
+            output = self._forward_q8kv8_prefill(
+                q,
+                layer,
+                metadata.token_slot_table,
+                topk_indices,
+                cu_seqlens_q.to(torch.int32),
+                forward_batch.seq_lens.to(q.device, dtype=torch.int32),
+                sequence_lens,
+            )
+            return self._pad_extend_output(output, num_output_rows)
         if not any(prefix_lens):
             output = sparse_gqa_fwd_interface_triton(
                 q.contiguous(),
@@ -1628,6 +1695,28 @@ class QwenSparseAttnBackend(AttentionBackend):
         seq_lens = [int(x) for x in forward_batch.seq_lens_cpu[: meta.bs]]
         extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu[: meta.bs]]
         prefix_lens = [seq - extend for seq, extend in zip(seq_lens, extend_lens)]
+        if (
+            getattr(self, "qsa_prefill_backend", "auto")
+            in ("flashmla_sparse_q8", "triton_fp8")
+            # The gathered BF16 K/V are already contiguous for a cold CP chunk.
+            # The native FP8 paged kernel currently wins only against the paged
+            # prefix path; avoid quantization/indexing overhead on cold chunks.
+            and (self.qsa_prefill_backend != "triton_fp8" or any(prefix_lens))
+            and save_kv_cache
+            and q.is_cuda
+        ):
+            output = self._forward_q8kv8_prefill(
+                q,
+                layer,
+                metadata.token_slot_table[: meta.bs],
+                indices,
+                meta.cu_seqlens_q_combined_tensor,
+                meta.kv_len_combined_tensor,
+                seq_lens,
+            )
+            if pending is not None:
+                get_stream("qsa_cp_kv").wait_stream(torch.cuda.current_stream())
+            return self._pad_extend_output(output, num_output_rows)
         if any(prefix_lens) and save_kv_cache and q.is_cuda:
             # Every selected token, prefix or new, is in the pool now (the
             # gathered new K/V was just written), so read it in place instead of
@@ -1930,6 +2019,53 @@ class QwenSparseAttnBackend(AttentionBackend):
             return output.reshape(q.shape[0], -1)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
+        if (
+            self._qsa_decode_fp8
+            and q.dtype == torch.bfloat16
+            and q.shape[-1] == 256
+            and k_buffer.dtype == torch.float8_e4m3fn
+            and v_buffer.dtype == torch.float8_e4m3fn
+        ):
+            from sglang.srt.layers.attention.qsa.q8kv8_decode import (
+                QSAFP8DecodeWorkspace,
+            )
+
+            if self._qsa_fp8_workspace is None:
+                self._qsa_fp8_workspace = QSAFP8DecodeWorkspace()
+            req = (
+                metadata.row_req_pool_indices
+                if metadata.row_req_pool_indices is not None
+                else forward_batch.req_pool_indices
+            )
+            output = self._qsa_fp8_workspace.forward(
+                q,
+                k_buffer,
+                v_buffer,
+                self.req_to_token_pool.req_to_token,
+                req,
+                topk_indices,
+                metadata.sequence_lengths,
+                layer.scaling,
+            )
+            if self._qsa_fp8_capture:
+                from sglang.srt.layers.attention.qsa.fp8_diagnostics import (
+                    capture_fixture,
+                )
+
+                capture_fixture(
+                    self._qsa_fp8_capture,
+                    q,
+                    k_buffer,
+                    v_buffer,
+                    self.req_to_token_pool.req_to_token,
+                    req,
+                    topk_indices,
+                    metadata.sequence_lengths,
+                    layer.scaling,
+                    output,
+                    layer.layer_id,
+                )
+            return output.reshape(q.shape[0], -1)
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is not None:
             return self._forward_trtllm_sparse(

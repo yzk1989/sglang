@@ -49,9 +49,25 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
     # This hook runs before speculative defaults and NEXTN alias resolution.
     # Native MTP keeps the target's CP/TP placement. DFLASH consumes the
     # target's gathered hidden states and runs its draft with ordinary TP.
-    # Only GLM-5.3-Flash has these speculative paths ported.
+    # Qwen native MTP is restricted to PD prefill; GLM also supports DFLASH.
     if cfg.speculative_algorithm is not None:
-        if model.hf_config.architectures[0] != "Glm5NextForConditionalGeneration":
+        if model.hf_config.architectures[0] == "Qwen4ExpForConditionalGeneration":
+            # Qwen owns CP split/gather in Qwen4ExpModel, including the widened
+            # HC states used by its native MTP. Only enable the PD prefill path:
+            # draft decoding/verification on a CP target is not covered here.
+            if (
+                cfg.disaggregation_mode != "prefill"
+                or cfg.speculative_algorithm.upper() not in ("EAGLE", "NEXTN")
+                or cfg.speculative_draft_model_path not in (None, cfg.model_path)
+                or cfg.speculative_eagle_topk not in (None, 1)
+                or cfg.speculative_num_steps != 1
+                or cfg.speculative_num_draft_tokens != 2
+            ):
+                raise ValueError(
+                    "Qwen CP-TP group sharing supports only native MTP "
+                    "1/1/2 on a PD prefill server."
+                )
+        elif model.hf_config.architectures[0] != "Glm5NextForConditionalGeneration":
             raise ValueError(
                 "--speculative-algorithm is not supported with CP-TP group sharing."
             )
@@ -72,9 +88,12 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
     }
     if model.hf_config.architectures[0] == "Qwen4ExpForConditionalGeneration":
         unsupported |= {
-            # The MoE runs TP experts on rows gathered over the TP group.
-            # Waterfill turns on DeepEP and EP after this hook.
-            "ep-size > 1": view.ep_size > 1,
+            # The boundary gathers the same CP rows on every rank before MoE,
+            # then sums expert contributions before taking back the CP shard.
+            # With EP == TP, each rank owns whole experts (MoE TP == 1),
+            # preserving FP8 block scales even for narrow expert dimensions.
+            # Mixed EP/TP subgroups and token-dispatch a2a are not covered.
+            "ep-size not in (1, tp-size)": view.ep_size not in (1, cfg.tp_size),
             "moe-a2a-backend": view.moe_a2a_backend != "none",
             "enable-waterfill": cfg.enable_waterfill,
             "pp-size > 1": cfg.pp_size > 1,

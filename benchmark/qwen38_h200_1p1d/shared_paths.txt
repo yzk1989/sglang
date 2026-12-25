@@ -1,0 +1,14 @@
+python/sglang/srt/models/qwen3_5.py
+python/sglang/srt/layers/hyperconnection.py
+python/sglang/srt/layers/layer_boundary/residual/gated.py
+python/sglang/srt/layers/cp/qwen_gdn_async_projection.py
+python/sglang/srt/layers/cp/qwen_moe_fp8_transport.py
+python/sglang/srt/layers/cp/zigzag.py
+python/sglang/srt/layers/moe/mega_moe_sm90.py
+python/sglang/srt/layers/layer_boundary/factories.py
+python/sglang/kernels/ops/elementwise/hc_combine_norm.py
+python/sglang/srt/models/qwen2_moe.py
+python/sglang/srt/disaggregation/utils.py
+python/sglang/srt/mem_cache/qsa_kv_pool.py
+python/sglang/srt/disaggregation/prefill.py
+python/sglang/kernels/jit/csrc/elementwise/hc_combine_norm.cuh

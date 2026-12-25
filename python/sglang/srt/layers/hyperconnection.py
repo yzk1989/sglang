@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 from typing import Optional
 
@@ -165,6 +166,12 @@ class GatedResidual(HyperConnectionBase):
             )
             self._mix_up_weight_padded = None
 
+        self._hc_fuse_norm = (
+            os.environ.get("SGLANG_HC_COMBINE_NORM_FUSION", "0") == "1"
+            and self.hc_count == 4 and self.hidden_size == 2560
+            and config.hc_per_branch_norm and config.params_dtype == torch.bfloat16
+            and torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
+        )
         self._gate_stream = None
         if use_combine:
             self.block_inject_weight = nn.Linear(
@@ -348,6 +355,20 @@ class GatedResidual(HyperConnectionBase):
                 next_norm.weight,
                 next_norm.variance_epsilon,
             )
+        if (
+            self._hc_fuse_norm and next_norm is not None and partials is None
+            and next_norm.group_size == self.hidden_size
+            and block_output.is_cuda and block_output.dtype == torch.bfloat16
+            and hyper_input.dtype == torch.bfloat16
+            and residuals[1].dtype == torch.bfloat16
+            and self.block_inject_weight.weight.dtype == torch.bfloat16
+            and next_norm.weight.dtype == torch.bfloat16
+            and block_output.shape[0] > 32
+        ):
+            from sglang.kernels.ops.elementwise.hc_combine_norm import hc_combine_norm
+            return hc_combine_norm(block_output, hyper_input, residuals[1],
+                                   self.block_inject_weight.weight, next_norm.weight,
+                                   next_norm.variance_epsilon)
         return self.combine(block_output, residuals), None
 
     def combine(

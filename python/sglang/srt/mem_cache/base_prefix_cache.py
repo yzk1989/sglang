@@ -17,7 +17,6 @@ from typing import (
 )
 
 import torch
-
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.events import KVCacheEventRecorder
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -445,6 +444,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     @abstractmethod
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         pass
+
+    def match_prefix_for_pd_decode(self, params: MatchPrefixParams) -> MatchResult:
+        """Match a PD prefix whose recurrent state is transferred separately."""
+        return self.match_prefix(params)
 
     def supports_fast_match_prefix(self) -> bool:
         return False
